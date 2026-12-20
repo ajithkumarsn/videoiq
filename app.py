@@ -46,16 +46,38 @@ def metadata_oembed(vid):
     }
 
 def transcript_for(vid):
+    """Fetch any available caption language; translate to English when YouTube allows it."""
     try:
         api = YouTubeTranscriptApi()
-        items = api.fetch(vid, languages=['en'])
-        return " ".join(x.text.replace("\n"," ") for x in items)
-    except Exception:
-        try:
-            items = YouTubeTranscriptApi.get_transcript(vid, languages=['en'])
-            return " ".join(x.get('text','').replace("\n"," ") for x in items)
-        except Exception:
-            return ""
+        transcript_list = api.list(vid)
+        candidates = list(transcript_list)
+        if not candidates:
+            return {"text": "", "language": "", "translated": False}
+
+        # Prefer an English transcript when available; otherwise use a transcript
+        # that YouTube says can be translated, then any available transcript.
+        chosen = next((t for t in candidates if str(t.language_code).lower().startswith("en")), None)
+        if chosen is None:
+            chosen = next((t for t in candidates if getattr(t, "is_translatable", False)), None)
+        if chosen is None:
+            chosen = candidates[0]
+
+        source_language = getattr(chosen, "language", None) or getattr(chosen, "language_code", "unknown")
+        translated = False
+        selected = chosen
+        if not str(getattr(chosen, "language_code", "")).lower().startswith("en") and getattr(chosen, "is_translatable", False):
+            try:
+                selected = chosen.translate("en")
+                translated = True
+            except Exception:
+                selected = chosen
+
+        snippets = selected.fetch()
+        text_value = " ".join(str(item.text).replace("\\n", " ") for item in snippets)
+        return {"text": text_value, "language": source_language, "translated": translated}
+    except Exception as exc:
+        logging.warning("Transcript retrieval failed for %s: %s", vid, str(exc)[:250])
+        return {"text": "", "language": "", "translated": False}
 
 def score_text(text, info):
     words = re.findall(r"\b[\w']+\b", text.lower())
@@ -142,7 +164,7 @@ def analyse(req: AnalyseRequest):
         raise HTTPException(502, "YouTube could not provide public metadata for this link. The video may be unavailable, restricted, or requests from this hosting region may be blocked. Details: " + extraction_error[:180])
     transcript=transcript_for(vid)
     scores,strengths,improvements,hook_note=score_text(transcript,info)
-    fallback={'scores':scores,'strengths':strengths,'improvements':improvements,'details':{'hook':hook_note,'story':('Transcript length: '+str(len(transcript.split()))+' words. Visual storytelling and editing are not directly observed.') if transcript else 'Transcript unavailable. Narrative structure cannot be assessed reliably from metadata alone.','seo':f'Title: “{info.get("title","Untitled")}”. This is a basic title review, not a search-volume or ranking prediction.','audience':'Public view count is shown above. Private retention, CTR and watch time are not accessible for other creators.'}}
+    fallback={'scores':scores,'strengths':strengths,'improvements':improvements,'details':{'hook':hook_note,'story':('Transcript length: '+str(len(transcript.split()))+' words. Source caption language: '+str(transcript_data.get('language') or 'unknown')+'. Visual storytelling and editing are not directly observed.') if transcript else 'Transcript unavailable. Narrative structure cannot be assessed reliably from metadata alone.','seo':f'Title: “{info.get("title","Untitled")}”. This is a basic title review, not a search-volume or ranking prediction.','audience':'Public view count is shown above. Private retention, CTR and watch time are not accessible for other creators.'}}
     review, analysis_mode=ai_review(transcript,info,fallback)
     scores=review.get('scores',scores); strengths=review.get('strengths',strengths); improvements=review.get('improvements',improvements)
     duration=info.get('duration') or 0
@@ -151,7 +173,7 @@ def analyse(req: AnalyseRequest):
     upload=f'{upload[:4]}-{upload[4:6]}-{upload[6:]}' if len(upload)==8 else ''
     title=info.get('title','Untitled')
     return {'video':{'title':title,'channel':info.get('channel') or info.get('uploader') or 'Unknown channel','thumbnail':info.get('thumbnail') or f'https://i.ytimg.com/vi/{vid}/hqdefault.jpg','views':info.get('view_count'),'duration':f'{mins}:{secs:02d}','upload_date':upload},
-      'transcript_available':bool(transcript),'transcript':transcript[:18000],
+      'transcript_available':bool(transcript),'transcript':transcript[:18000], 'transcript_language':transcript_data.get('language',''), 'transcript_translated_to_english':transcript_data.get('translated',False),
       'scores':scores,'strengths':strengths,'improvements':improvements,'analysis_mode':analysis_mode, 'metadata_source': 'YouTube oEmbed fallback' if extraction_error else 'yt-dlp',
       'details':review.get('details',fallback['details'])}
 
