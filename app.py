@@ -1,5 +1,6 @@
-import os, re, json, urllib.request, urllib.error
+import os, re, json, urllib.request, urllib.error, logging
 from datetime import datetime
+from urllib.parse import urlparse, parse_qs
 from typing import Optional
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
@@ -14,9 +15,35 @@ class AnalyseRequest(BaseModel):
     url: str
 
 def video_id(url):
-    m = re.search(r'(?:youtu\.be/|youtube\.com/(?:watch\?v=|embed/|shorts/|live/))([A-Za-z0-9_-]{11})', url)
-    if not m: raise HTTPException(400, "Please enter a valid YouTube video URL.")
-    return m.group(1)
+    try:
+        parsed = urlparse(url.strip())
+        host = (parsed.hostname or "").lower()
+        vid = ""
+        if host in ("youtu.be", "www.youtu.be"):
+            vid = parsed.path.strip("/").split("/")[0]
+        elif host.endswith("youtube.com"):
+            if parsed.path == "/watch":
+                vid = parse_qs(parsed.query).get("v", [""])[0]
+            elif parsed.path.startswith(("/embed/", "/shorts/", "/live/")):
+                vid = parsed.path.strip("/").split("/")[1]
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+            return vid
+    except Exception:
+        pass
+    raise HTTPException(400, "Invalid YouTube URL. Paste a full youtube.com/watch?v=… or youtu.be/… link.")
+
+def metadata_oembed(vid):
+    endpoint = "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=" + vid + "&format=json"
+    req = urllib.request.Request(endpoint, headers={"User-Agent":"Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    return {
+        "id": vid, "title": data.get("title", "Untitled"),
+        "channel": data.get("author_name", "Unknown channel"),
+        "uploader": data.get("author_name", "Unknown channel"),
+        "thumbnail": data.get("thumbnail_url", f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"),
+        "duration": 0, "view_count": None, "upload_date": ""
+    }
 
 def transcript_for(vid):
     try:
@@ -97,10 +124,22 @@ Rules: if transcript unavailable, explicitly mark content judgements as low-conf
 @app.post("/api/analyse")
 def analyse(req: AnalyseRequest):
     vid=video_id(req.url)
-    opts={'quiet':True,'no_warnings':True,'skip_download':True,'extract_flat':False}
+    opts={'quiet':True,'no_warnings':True,'skip_download':True,'extract_flat':False,
+          'socket_timeout':20,'retries':1,'extractor_retries':1,
+          'http_headers':{'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'}}
+    extraction_error = None
     try:
-      with yt_dlp.YoutubeDL(opts) as ydl: info=ydl.extract_info(f'https://www.youtube.com/watch?v={vid}',download=False)
-    except Exception as e: raise HTTPException(400, "YouTube metadata could not be retrieved. The video may be private, restricted or unavailable.")
+      with yt_dlp.YoutubeDL(opts) as ydl:
+          info=ydl.extract_info(f'https://www.youtube.com/watch?v={vid}',download=False)
+    except Exception as e:
+      extraction_error = str(e)[:350]
+      logging.exception("yt-dlp metadata extraction failed for video %s", vid)
+      try:
+        info = metadata_oembed(vid)
+        logging.warning("Using YouTube oEmbed fallback for video %s", vid)
+      except Exception as fallback_error:
+        logging.exception("YouTube oEmbed fallback failed for video %s", vid)
+        raise HTTPException(502, "YouTube could not provide public metadata for this link. The video may be unavailable, restricted, or requests from this hosting region may be blocked. Details: " + extraction_error[:180])
     transcript=transcript_for(vid)
     scores,strengths,improvements,hook_note=score_text(transcript,info)
     fallback={'scores':scores,'strengths':strengths,'improvements':improvements,'details':{'hook':hook_note,'story':('Transcript length: '+str(len(transcript.split()))+' words. Visual storytelling and editing are not directly observed.') if transcript else 'Transcript unavailable. Narrative structure cannot be assessed reliably from metadata alone.','seo':f'Title: “{info.get("title","Untitled")}”. This is a basic title review, not a search-volume or ranking prediction.','audience':'Public view count is shown above. Private retention, CTR and watch time are not accessible for other creators.'}}
@@ -113,7 +152,7 @@ def analyse(req: AnalyseRequest):
     title=info.get('title','Untitled')
     return {'video':{'title':title,'channel':info.get('channel') or info.get('uploader') or 'Unknown channel','thumbnail':info.get('thumbnail') or f'https://i.ytimg.com/vi/{vid}/hqdefault.jpg','views':info.get('view_count'),'duration':f'{mins}:{secs:02d}','upload_date':upload},
       'transcript_available':bool(transcript),'transcript':transcript[:18000],
-      'scores':scores,'strengths':strengths,'improvements':improvements,'analysis_mode':analysis_mode,
+      'scores':scores,'strengths':strengths,'improvements':improvements,'analysis_mode':analysis_mode, 'metadata_source': 'YouTube oEmbed fallback' if extraction_error else 'yt-dlp',
       'details':review.get('details',fallback['details'])}
 
 @app.get("/")
