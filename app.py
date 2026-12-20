@@ -162,6 +162,25 @@ def analyse(req: AnalyseRequest):
       except Exception as fallback_error:
         logging.exception("YouTube oEmbed fallback failed for video %s", vid)
         raise HTTPException(502, "YouTube could not provide public metadata for this link. The video may be unavailable, restricted, or requests from this hosting region may be blocked. Details: " + extraction_error[:180])
+    transcript_data=transcript_for(vid)
+    transcript=transcript_data.get('text','')
+    scores,strengths,improvements,hook_note=score_text(transcript,info)
+    fallback={'scores':scores,'strengths':strengths,'improvements':improvements,'details':{'hook':hook_note,'story':('Transcript length: '+str(len(transcript.split()))+' words. Source caption language: '+str(transcript_data.get('language') or 'unknown')+'. Visual storytelling and editing are not directly observed.') if transcript else 'Transcript unavailable. Narrative structure cannot be assessed reliably from metadata alone.','seo':f'Title: “{info.get("title","Untitled")}”. This is a basic title review, not a search-volume or ranking prediction.','audience':'Public view count is shown above. Private retention, CTR and watch time are not accessible for other creators.'}}
+    review, analysis_mode=ai_review(transcript,info,fallback)
+    scores=review.get('scores',scores); strengths=review.get('strengths',strengths); improvements=review.get('improvements',improvements)
+    duration=info.get('duration') or 0
+    mins,secs=divmod(duration,60)
+    upload=info.get('upload_date') or ''
+    upload=f'{upload[:4]}-{upload[4:6]}-{upload[6:]}' if len(upload)==8 else ''
+    title=info.get('title','Untitled')
+    return {'video':{'title':title,'channel':info.get('channel') or info.get('uploader') or 'Unknown channel','thumbnail':info.get('thumbnail') or f'https://i.ytimg.com/vi/{vid}/hqdefault.jpg','views':info.get('view_count'),'duration':f'{mins}:{secs:02d}','upload_date':upload},
+      'transcript_available':bool(transcript),'transcript':transcript[:18000], 'transcript_language':transcript_data.get('language',''), 'transcript_translated_to_english':transcript_data.get('translated',False),
+      'scores':scores,'strengths':strengths,'improvements':improvements,'analysis_mode':analysis_mode, 'metadata_source': 'YouTube oEmbed fallback' if extraction_error else 'yt-dlp',
+      'details':review.get('details',fallback['details'])}
+
+@app.get("/")
+def home(): return FileResponse(os.path.join(ROOT,'index.html'))
+blocked. Details: " + extraction_error[:180])
     transcript=transcript_for(vid)
     scores,strengths,improvements,hook_note=score_text(transcript,info)
     fallback={'scores':scores,'strengths':strengths,'improvements':improvements,'details':{'hook':hook_note,'story':('Transcript length: '+str(len(transcript.split()))+' words. Source caption language: '+str(transcript_data.get('language') or 'unknown')+'. Visual storytelling and editing are not directly observed.') if transcript else 'Transcript unavailable. Narrative structure cannot be assessed reliably from metadata alone.','seo':f'Title: “{info.get("title","Untitled")}”. This is a basic title review, not a search-volume or ranking prediction.','audience':'Public view count is shown above. Private retention, CTR and watch time are not accessible for other creators.'}}
